@@ -5,7 +5,7 @@ import {
   threadResumeParamsSchema, threadStartParamsSchema, threadStopParamsSchema, turnStartParamsSchema,
   turnSteerParamsSchema, type PromptInput, type ProviderHealth, type ThreadDelta,
 } from '@get-bb/plugin-sdk/provider-bridge';
-import { chatTurn } from './conversation.mjs';
+import { chatTurn, connectedThreadHint } from './conversation.mjs';
 import { model } from './model.mjs';
 import { authorizeKey, connectKey, savedKey } from './credentials.mjs';
 
@@ -33,12 +33,14 @@ async function readHealth(): Promise<ProviderHealth> {
 
 async function reply(session: Session, message: string, signal: AbortSignal): Promise<string> {
   if (message.trim() === '/' + connectCommand) {
-    await connectKey({ signal });
-    return 'Искра подключена. Задайте вопрос в этом треде.';
+    const credential = await connectKey({ signal });
+    return connectedThreadHint({ dir: dataDir, thread: session.thread, credential });
   }
   const credential = await savedKey() ?? await connectKey({ signal });
   return chatTurn({
-    dir: dataDir, thread: session.thread, message, credential,
+    dir: dataDir, thread: session.thread, message, credential, signal,
+    onBusy: () => emit(session, { kind: 'provider.warning',
+      summary: 'Искра ещё готовит предыдущий ответ. Текущий вопрос отправится автоматически.' }),
     request: (body: unknown) => fetch(api + '/chat/completions', {
       method: 'POST', redirect: 'error', signal,
       headers: { Authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
