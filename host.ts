@@ -7,7 +7,7 @@ import {
 } from '@get-bb/plugin-sdk/provider-bridge';
 import { chatTurn, connectedThreadHint } from './conversation.mjs';
 import { model } from './model.mjs';
-import { authorizeKey, connectKey, savedKey } from './credentials.mjs';
+import { authorizeKey, savedKey, setupHint } from './credentials.mjs';
 
 const io = createBridgeIo();
 const api = 'https://cloud.iskrabot.ru/api/openai/v1';
@@ -15,15 +15,15 @@ let dataDir: string;
 
 const connectCommand = 'iskra-connect';
 
-async function readHealth(): Promise<ProviderHealth> {
+async function readHealth(configured?: string): Promise<ProviderHealth> {
   const health: ProviderHealth = {
     status: 'unauthenticated', statusMessage: null, accountEmail: null, planLabel: null,
     installedVersion: null, minimumSupportedVersion: null, canInstall: false,
     canUpdate: false, loginCommand: null,
   };
   try {
-    const key = await savedKey();
-    if (!key) return { ...health, statusMessage: 'Отправьте первое сообщение Искре, чтобы подключить ключ.' };
+    const key = await savedKey(configured);
+    if (!key) return { ...health, status: 'unknown', statusMessage: 'Ключ проекта проверяется при обращении. ' + setupHint };
     await authorizeKey(key);
     return { ...health, status: 'ready' };
   } catch (error) {
@@ -31,12 +31,13 @@ async function readHealth(): Promise<ProviderHealth> {
   }
 }
 
-async function reply(session: Session, message: string, signal: AbortSignal, reasoningLevel?: string): Promise<string> {
+async function reply(session: Session, message: string, signal: AbortSignal, reasoningLevel?: string, configured?: string): Promise<string> {
+  const credential = await savedKey(configured);
+  if (!credential) throw new Error(setupHint);
   if (message.trim() === '/' + connectCommand) {
-    const credential = await connectKey({ signal });
+    await authorizeKey(credential, fetch, signal);
     return connectedThreadHint({ dir: dataDir, thread: session.thread, credential });
   }
-  const credential = await savedKey() ?? await connectKey({ signal });
   return chatTurn({
     dir: dataDir, thread: session.thread, message, credential, signal, reasoningLevel,
     onBusy: () => emit(session, { kind: 'provider.warning',
@@ -49,7 +50,7 @@ async function reply(session: Session, message: string, signal: AbortSignal, rea
   });
 }
 
-type Turn = { input: PromptInput[]; clientRequestId?: string; reasoningLevel?: string };
+type Turn = { input: PromptInput[]; clientRequestId?: string; reasoningLevel?: string; configuredKey?: string };
 type Session = { thread: string; active?: AbortController; queued: Turn[] };
 const sessions = new Map<string, Session>();
 function notify(method: string, params: unknown) {
@@ -70,7 +71,7 @@ async function runTurn(session: Session, turn: Turn) {
     }
     const message = turn.input.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
     if (!message.trim()) throw new Error('Введите текст сообщения.');
-    const text = await reply(session, message, active.signal, turn.reasoningLevel);
+    const text = await reply(session, message, active.signal, turn.reasoningLevel, turn.configuredKey);
     if (!active.signal.aborted) {
       const key = { channel: 'assistant' };
       emit(session,
@@ -121,11 +122,11 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
       } });
     }
     if (method === 'provider/health') {
-      void readHealth().then(health => io.sendResult(id, { supported: true, health }));
+      void readHealth(providerMaintenanceParamsSchema.parse(params).envVars?.ISKRA_API_KEY).then(health => io.sendResult(id, { supported: true, health }));
       return;
     }
     if (method === 'commands/list') {
-      return io.sendResult(id, { commands: [{ name: connectCommand, description: 'Подключить или заменить API-ключ Искры' }] });
+      return io.sendResult(id, { commands: [{ name: connectCommand, description: 'Проверить подключение Искры и ключ для этого треда' }] });
     }
     if (method === 'model/list') return io.sendResult(id, { models: [{ ...model, model: model.id }], selectedOnlyModels: [] });
     const data = valid.data;
@@ -141,7 +142,7 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
       emit(session, { kind: 'session.reset' });
       io.sendResult(id, { providerThreadId: thread, sessionRestorable: true });
       if (Array.isArray(data.input) && data.input.length) {
-        void runTurn(session, { input: data.input, reasoningLevel: data.options.reasoningLevel });
+        void runTurn(session, { input: data.input, reasoningLevel: data.options.reasoningLevel, configuredKey: data.options.envVars?.ISKRA_API_KEY });
       }
       return;
     }
@@ -158,7 +159,7 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     }
     if (method === 'turn/steer' && !session.active) return io.sendError(id, errors.NO_ACTIVE_TURN, 'Ход уже завершён.');
     const turn = { input: data.input as PromptInput[], clientRequestId: data.clientRequestId as string,
-      reasoningLevel: data.options.reasoningLevel };
+      reasoningLevel: data.options.reasoningLevel, configuredKey: data.options.envVars?.ISKRA_API_KEY };
     io.sendResult(id, {});
     if (session.active) session.queued.push(turn);
     else void runTurn(session, turn);

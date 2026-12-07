@@ -1,0 +1,23 @@
+name: Plugin tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  bb:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm test
+      - name: Install bb 0.51.0
+        run: npm install --prefix "${{ runner.temp }}/iskra-bb" bb-app@0.51.0
+      - name: Start bb and exercise the installed provider
+        run: python tests/bb_smoke.py "${{ runner.temp }}/iskra-bb/node_modules/bb-app"

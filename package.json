@@ -1,11 +1,11 @@
 {
   "name": "bb-plugin-iskra",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "repository": { "type": "git", "url": "https://github.com/iskradevs/bb-plugin-iskra.git" },
   "homepage": "https://github.com/iskradevs/bb-plugin-iskra#readme",
-  "keywords": ["bb-plugin", "iskra", "chat", "macos"],
+  "keywords": ["bb-plugin", "iskra", "chat"],
   "bbMarketplace": { "category": "agents-and-providers", "screenshots": ["./screenshots/iskra-thread.png"] },
   "engines": { "bb": ">=0.51.0 <0.52.0", "bbPluginSdk": "0.6.216" },
   "bb": {
@@ -15,6 +15,6 @@
     "server": "./server.ts",
     "host": "./host.ts"
   },
-  "scripts": { "test": "node --test *.test.mjs" },
+  "scripts": { "test": "node --test" },
   "dependencies": { "@get-bb/plugin-sdk": "0.6.216" }
 }

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { setupHint } from './credentials.mjs';
 import { executionFields } from './model.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -99,7 +100,7 @@ export async function chatTurn({ dir, thread, message, credential, request, sign
     }, signal, onBusy));
   }
   if (response.status === 401 || response.status === 403) {
-    throw new Error('Проверьте доступ к Искре. Для подключения нового ключа выберите /iskra-connect.');
+    throw new Error('Проверьте срок действия ключа и право chat:run. ' + setupHint);
   }
   if (!response.ok) {
     throw new Error('Искра вернула HTTP ' + response.status + ' (' + (data?.error?.code || 'ошибка API') + ').');
