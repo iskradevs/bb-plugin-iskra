@@ -66,6 +66,30 @@ test('retries the identical follow-up only for a confirmed busy generation', asy
   assert.equal(calls, 1);
 });
 
+test('switches complexity within one thread and keeps the selected level on expiry', async t => {
+  const { args } = await fixture(t);
+  let conversationId;
+  for (const [level, complexity] of [
+    [undefined, undefined], ['hard', 'hard'], ['medium', undefined],
+    ['simple', 'simple'], ['normal', 'normal'],
+  ]) {
+    let attempts = 0;
+    await chatTurn({ ...args, message: 'Вопрос', reasoningLevel: level, request: async body => {
+      attempts++;
+      assert.equal(body.model, 'iskra');
+      if (complexity) assert.deepEqual(body.iskra_exec, { complexity });
+      else assert.ok(!Object.hasOwn(body, 'iskra_exec'));
+      assert.equal(body.conversation_id, attempts === 1 ? conversationId : undefined);
+      if (level === 'hard' && attempts === 1) return error('conversation_expired', 404);
+      conversationId = attempts === 2 ? 'restored' : conversationId ?? 'first';
+      return ok(conversationId, 'Ответ');
+    }});
+    assert.equal(attempts, level === 'hard' ? 2 : 1);
+  }
+  await assert.rejects(chatTurn({ ...args, message: 'Вопрос', reasoningLevel: 'typo',
+    request: async () => assert.fail('Unexpected request') }), /уровень сложности/);
+});
+
 test('Stop cancels a busy wait before another request or history write', async t => {
   const { send } = await fixture(t);
   const controller = new AbortController();

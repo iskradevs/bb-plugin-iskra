@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { executionFields } from './model.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const maxMessages = 200;
@@ -78,8 +79,8 @@ async function submit(request, body, signal, onBusy) {
 }
 
 /** @param {{dir: string, thread: string, message: string, credential: string,
- * request: (body: object) => Promise<Response>, signal?: AbortSignal, onBusy?: () => void}} options */
-export async function chatTurn({ dir, thread, message, credential, request, signal, onBusy }) {
+ * request: (body: object) => Promise<Response>, signal?: AbortSignal, reasoningLevel?: string, onBusy?: () => void}} options */
+export async function chatTurn({ dir, thread, message, credential, request, signal, reasoningLevel, onBusy }) {
   const path = join(dir, digest(thread) + '.json');
   const owner = digest(credential);
   const state = await readState(path, owner);
@@ -88,12 +89,13 @@ export async function chatTurn({ dir, thread, message, credential, request, sign
   }
 
   const user = { role: 'user', content: message };
+  const options = { model: 'iskra', ...executionFields(reasoningLevel) };
   let { response, data } = await submit(request, {
-    model: 'iskra', messages: [user], conversation_id: state.conversation_id,
+    ...options, messages: [user], conversation_id: state.conversation_id,
   }, signal, onBusy);
   if (state.conversation_id && response.status === 404 && data?.error?.code === 'conversation_expired') {
     ({ response, data } = await submit(request, {
-      model: 'iskra', messages: restoreMessages(state.messages, user),
+      ...options, messages: restoreMessages(state.messages, user),
     }, signal, onBusy));
   }
   if (response.status === 401 || response.status === 403) {

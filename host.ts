@@ -31,14 +31,14 @@ async function readHealth(): Promise<ProviderHealth> {
   }
 }
 
-async function reply(session: Session, message: string, signal: AbortSignal): Promise<string> {
+async function reply(session: Session, message: string, signal: AbortSignal, reasoningLevel?: string): Promise<string> {
   if (message.trim() === '/' + connectCommand) {
     const credential = await connectKey({ signal });
     return connectedThreadHint({ dir: dataDir, thread: session.thread, credential });
   }
   const credential = await savedKey() ?? await connectKey({ signal });
   return chatTurn({
-    dir: dataDir, thread: session.thread, message, credential, signal,
+    dir: dataDir, thread: session.thread, message, credential, signal, reasoningLevel,
     onBusy: () => emit(session, { kind: 'provider.warning',
       summary: 'Искра ещё готовит предыдущий ответ. Текущий вопрос отправится автоматически.' }),
     request: (body: unknown) => fetch(api + '/chat/completions', {
@@ -49,7 +49,7 @@ async function reply(session: Session, message: string, signal: AbortSignal): Pr
   });
 }
 
-type Turn = { input: PromptInput[]; clientRequestId?: string };
+type Turn = { input: PromptInput[]; clientRequestId?: string; reasoningLevel?: string };
 type Session = { thread: string; active?: AbortController; queued: Turn[] };
 const sessions = new Map<string, Session>();
 function notify(method: string, params: unknown) {
@@ -70,7 +70,7 @@ async function runTurn(session: Session, turn: Turn) {
     }
     const message = turn.input.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
     if (!message.trim()) throw new Error('Введите текст сообщения.');
-    const text = await reply(session, message, active.signal);
+    const text = await reply(session, message, active.signal, turn.reasoningLevel);
     if (!active.signal.aborted) {
       const key = { channel: 'assistant' };
       emit(session,
@@ -140,7 +140,9 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
       notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, { threadId: thread, providerThreadId: thread });
       emit(session, { kind: 'session.reset' });
       io.sendResult(id, { providerThreadId: thread, sessionRestorable: true });
-      if (Array.isArray(data.input) && data.input.length) void runTurn(session, { input: data.input });
+      if (Array.isArray(data.input) && data.input.length) {
+        void runTurn(session, { input: data.input, reasoningLevel: data.options.reasoningLevel });
+      }
       return;
     }
     const session = sessions.get(thread);
@@ -155,7 +157,8 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
       return io.sendResult(id, {});
     }
     if (method === 'turn/steer' && !session.active) return io.sendError(id, errors.NO_ACTIVE_TURN, 'Ход уже завершён.');
-    const turn = { input: data.input as PromptInput[], clientRequestId: data.clientRequestId as string };
+    const turn = { input: data.input as PromptInput[], clientRequestId: data.clientRequestId as string,
+      reasoningLevel: data.options.reasoningLevel };
     io.sendResult(id, {});
     if (session.active) session.queued.push(turn);
     else void runTurn(session, turn);

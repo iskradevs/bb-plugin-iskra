@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-iskra",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "repository": { "type": "git", "url": "https://github.com/iskradevs/bb-plugin-iskra.git" },
@@ -10,7 +10,7 @@
   "engines": { "bb": ">=0.51.0 <0.52.0", "bbPluginSdk": "0.6.216" },
   "bb": {
     "name": "Искра",
-    "description": "Выберите Искру как агента bb и продолжайте разговор в том же треде на Mac.",
+    "description": "Поручайте задачи Искре из треда Codex или Claude Code в bb или общайтесь с ней напрямую.",
     "branding": { "icon": "./assets/iskra.svg" },
     "server": "./server.ts",
     "host": "./host.ts"
