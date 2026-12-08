@@ -17,7 +17,10 @@ if (original) {
       const path = require('node:path');
       const { setTimeout } = require('node:timers/promises');
       await fs.writeFile(path.join(process.env.ISKRA_TEST_MARKERS, text), '');
-      await setTimeout(60000, undefined, { signal: init.signal });
+      const release = path.join(process.env.ISKRA_TEST_MARKERS, text + '.release');
+      while (!(await fs.access(release).then(() => true, () => false))) {
+        await setTimeout(100, undefined, { signal: init.signal });
+      }
     }
     const answer = (body.conversation_id === 'fixture-id' ? 'again ' : 'first ') + text;
     return Response.json({ conversation_id: 'fixture-id', choices: [{ message: { content: answer } }] });

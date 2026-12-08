@@ -1,7 +1,7 @@
 import {
   BRIDGE_JSON_RPC_ERRORS as errors, BRIDGE_NOTIFICATION_METHODS, PROVIDER_BRIDGE_PROTOCOL_VERSION,
   THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_NOTIFICATION_METHOD, createBridgeIo, createBridgeLineHandler,
-  experimental_defineProviderBridge, commandListParamsSchema, initializeParamsSchema, modelListParamsSchema, providerMaintenanceParamsSchema,
+  experimental_buildProviderCliEnv, experimental_spawnPortableProcess, experimental_defineProviderBridge, commandListParamsSchema, initializeParamsSchema, modelListParamsSchema, providerMaintenanceParamsSchema,
   threadResumeParamsSchema, threadStartParamsSchema, threadStopParamsSchema, turnStartParamsSchema,
   turnSteerParamsSchema, type PromptInput, type ProviderHealth, type ThreadDelta,
 } from '@get-bb/plugin-sdk/provider-bridge';
@@ -51,7 +51,7 @@ async function reply(session: Session, message: string, signal: AbortSignal, rea
 }
 
 type Turn = { input: PromptInput[]; clientRequestId?: string; reasoningLevel?: string; configuredKey?: string };
-type Session = { thread: string; active?: AbortController; queued: Turn[] };
+type Session = { thread: string; active?: AbortController };
 const sessions = new Map<string, Session>();
 function notify(method: string, params: unknown) {
   io.send({ jsonrpc: '2.0', method, params });
@@ -60,17 +60,41 @@ function emit(session: Session, ...deltas: ThreadDelta[]) {
   notify(THREAD_DELTA_NOTIFICATION_METHOD, { threadId: session.thread, deltas });
 }
 
+function inputText(input: PromptInput[]): string {
+  if (input.some(part => part.type !== 'text')) {
+    throw new Error('Искра для bb поддерживает текст. Вставьте содержимое вложения в сообщение.');
+  }
+  const text = input.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
+  if (!text.trim()) throw new Error('Введите текст сообщения.');
+  return text;
+}
+
+// Явный Send now обходит серверный message.dispatch. Если ход ещё идёт,
+// возвращаем сообщение в штатную очередь до подтверждения доставки мостом.
+async function enqueueBusyTurn(thread: string, turn: Turn, envVars?: Record<string, string>) {
+  const text = inputText(turn.input);
+  const env = experimental_buildProviderCliEnv(envVars);
+  const args = ['thread', 'tell', thread, '--mode', 'queue', '--message-file', '-', '--json'];
+  if (turn.reasoningLevel) args.push('--reasoning-level', turn.reasoningLevel);
+  const child = experimental_spawnPortableProcess({
+    command: env.BB_CLI || 'bb', args, env, stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  await new Promise<void>((resolve, reject) => {
+    const fail = () => reject(new Error('bb не смог добавить уточнение в очередь. Повторите отправку.'));
+    child.on('error', fail);
+    child.once('close', code => code === 0 ? resolve() : fail());
+    child.stdin!.on('error', fail);
+    child.stdin!.end(text);
+  });
+}
+
 async function runTurn(session: Session, turn: Turn) {
   const active = new AbortController();
   session.active = active;
   if (turn.clientRequestId) emit(session, { kind: 'input.accepted', clientRequestId: turn.clientRequestId });
   emit(session, { kind: 'turn.open' });
   try {
-    if (turn.input.some(part => part.type !== 'text')) {
-      throw new Error('Искра для bb поддерживает текст. Вставьте содержимое вложения в сообщение.');
-    }
-    const message = turn.input.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
-    if (!message.trim()) throw new Error('Введите текст сообщения.');
+    const message = inputText(turn.input);
     const text = await reply(session, message, active.signal, turn.reasoningLevel, turn.configuredKey);
     if (!active.signal.aborted) {
       const key = { channel: 'assistant' };
@@ -86,8 +110,6 @@ async function runTurn(session: Session, turn: Turn) {
     }
   } finally {
     session.active = undefined;
-    const next = session.queued.shift();
-    if (next && sessions.get(session.thread) === session) void runTurn(session, next);
   }
 }
 
@@ -136,7 +158,7 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
         return io.sendError(id, errors.SESSION_NOT_RESTORABLE, 'Этот диалог принадлежит другому треду.');
       }
       if (sessions.get(thread)?.active) return io.sendError(id, errors.BRIDGE_ERROR, 'Дождитесь ответа Искры.');
-      const session: Session = { thread, queued: [] };
+      const session: Session = { thread };
       sessions.set(thread, session);
       notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, { threadId: thread, providerThreadId: thread });
       emit(session, { kind: 'session.reset' });
@@ -150,7 +172,6 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     if (!session || data.providerThreadId !== thread) return io.sendError(id, errors.INVALID_PARAMS, 'Нет активного диалога.');
     if (method === 'thread/stop') {
       sessions.delete(thread);
-      session.queued.length = 0;
       if (session.active) {
         session.active.abort();
         if (data.intent === 'interrupt') emit(session, { kind: 'turn.boundary', status: 'interrupted' });
@@ -160,8 +181,14 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     if (method === 'turn/steer' && !session.active) return io.sendError(id, errors.NO_ACTIVE_TURN, 'Ход уже завершён.');
     const turn = { input: data.input as PromptInput[], clientRequestId: data.clientRequestId as string,
       reasoningLevel: data.options.reasoningLevel, configuredKey: data.options.envVars?.ISKRA_API_KEY };
+    if (session.active) {
+      void enqueueBusyTurn(thread, turn, data.options.envVars).then(
+        () => io.sendResult(id, {}),
+        error => io.sendError(id, errors.BRIDGE_ERROR, error.message),
+      );
+      return;
+    }
     io.sendResult(id, {});
-    if (session.active) session.queued.push(turn);
-    else void runTurn(session, turn);
+    void runTurn(session, turn);
   } }),
 });

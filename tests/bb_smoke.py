@@ -24,6 +24,12 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
     env = dict(os.environ, ISKRA_TEST_MARKERS=str(root), BB_DATA_DIR=str(data), BB_SERVER_URL='http://127.0.0.1:39756', BB_TELEMETRY='0',
                NODE_OPTIONS='--require "' + (repo / 'tests/cloud-fixture.cjs').as_posix() + '"')
 
+    config = root / 'claude-config'
+    config.mkdir()
+    env.update(ANTHROPIC_BASE_URL=api_url, ANTHROPIC_API_KEY='bb-test-key',
+               CLAUDE_CONFIG_DIR=str(config), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
+               BB_CLAUDE_CODE_EXECUTABLE=str(Path(sys.argv[2]).resolve()))
+
     def cli(*args, value=None, timeout=60):
         proc = subprocess.run([node, str(dist / 'bb.js'), *args, '--json'], cwd=repo, env=env,
                               input=value, encoding='utf-8', capture_output=True, timeout=timeout)
@@ -51,17 +57,8 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
         project = cli('project', 'create', '--machine', host, '--root', str(fixture), '--name', 'Iskra test')['id']
 
         def check_delegation():
-            config = root / 'claude-config'
-            config.mkdir()
-            # Configure only this isolated bb project and its Claude Code subprocess.
-            for name, value in {
-                'ANTHROPIC_BASE_URL': api_url, 'ANTHROPIC_API_KEY': 'bb-test-key',
-                'CLAUDE_CONFIG_DIR': str(config), 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
-                'BB_CLAUDE_CODE_EXECUTABLE': str(Path(sys.argv[2]).resolve()),
-            }.items():
-                cli('machine', 'env', 'set', name, '--project', project, value=value)
             parent = cli('thread', 'spawn', '--project', project, '--machine', host, '--environment',
-                         str(fixture), '--provider', 'claude-code', '--permission-mode', 'full',
+                         str(fixture), '--provider', 'claude-code', '--model', 'sonnet', '--permission-mode', 'full',
                          '--prompt', 'Попроси Искру: ' + QUESTION)['id']
             result = wait_turn(parent, 1)
             assert not result.get('error'), result
@@ -99,10 +96,11 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
         def output(thread):
             return cli('thread', 'output', thread)['output'].strip()
 
-        def check_stop():
-            waiting = spawn('wait-for-stop-1')
+        def check_queue(action):
+            marker = 'wait-for-stop-' + action
+            waiting = spawn(marker)
             deadline = time.monotonic() + 40
-            while not (root / 'wait-for-stop-1').exists():
+            while not (root / marker).exists():
                 if time.monotonic() >= deadline:
                     raise RuntimeError('The cloud did not receive the initial request: ' + str([e['data'].get('error') for e in cli('thread', 'log', waiting, '--all') if e['type'] == 'turn/completed']))
                 time.sleep(0.1)
@@ -110,19 +108,30 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
             delivery = cli('thread', 'tell', waiting, clarification, '--mode', 'steer')
             assert delivery['delivery'] == 'queued', delivery
             row = delivery['queuedMessage']
+            if action == 'finish':
+                (root / (marker + '.release')).touch()
+                assert not wait_turn(waiting, 2).get('error')
+                assert output(waiting) == 'again ' + clarification
+                assert not cli('thread', 'queue', 'list', waiting)
+                print('PASS: clarification delivered after natural completion')
+                return
+            if action == 'send-now':
+                cli('thread', 'queue', 'send', waiting, row['id'])
             cli('thread', 'stop', waiting)
             cli('thread', 'wait', waiting, '--status', 'idle', '--timeout', '40s')
             remaining = cli('thread', 'queue', 'list', waiting)
-            assert [r['id'] for r in remaining] == [row['id']], remaining
+            assert len(remaining) == 1 and clarification in json.dumps(remaining[0], ensure_ascii=False), remaining
+            row = remaining[0]
             cli('thread', 'queue', 'send', waiting, row['id'])
             assert not wait_turn(waiting, 2).get('error')
             assert output(waiting) == 'first ' + clarification
             assert not cli('thread', 'queue', 'list', waiting)
-            print('PASS: Stop keeps the clarification in the bb queue and Send delivers it')
+            print(f'PASS: {action} keeps the clarification in the bb queue and Send delivers it')
 
         keys = ['isk_' + c*43 for c in 'ab']
         configure(keys[0])
-        check_stop()
+        for action in ('stop', 'send-now', 'finish'):
+            check_queue(action)
         thread = spawn('hello')
         assert not wait_turn(thread, 1).get('error')
         assert output(thread) == 'first hello'
