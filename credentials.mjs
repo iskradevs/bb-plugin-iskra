@@ -63,8 +63,14 @@ export async function authorizeKey(key, request = fetch, signal = undefined) {
   if (response.status === 401) throw new Error('Искра отклонила ключ. Выпустите новый в настройках Искры.');
   if (response.status === 403) throw new Error('У ключа отсутствует право chat:run.');
   if (!response.ok) throw new Error('Ошибка проверки доступа к Искре (HTTP ' + response.status + ').');
-  const profile = await response.json();
-  if (!Array.isArray(profile.scopes) || !profile.scopes.includes('chat:run')) {
+  let profile;
+  try {
+    profile = await response.json();
+  } catch {
+    signal?.throwIfAborted();
+    throw new Error('Не удалось прочитать ответ Искры при проверке ключа.');
+  }
+  if (!Array.isArray(profile?.scopes) || !profile.scopes.includes('chat:run')) {
     throw new Error('У ключа отсутствует право chat:run.');
   }
 }

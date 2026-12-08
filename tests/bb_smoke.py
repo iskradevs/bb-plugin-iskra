@@ -7,11 +7,13 @@ import sys
 import tempfile
 import time
 
+from claude_fixture import QUESTION, local_claude_api
+
 repo = Path(__file__).resolve().parents[1]
 dist = Path(sys.argv[1]).resolve() / 'dist'
 node = 'node'
 
-with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp:
+with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_api() as api_url:
     root = Path(tmp)
     data = root / 'bb-data'
     fixture = root / 'checkout'
@@ -19,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp:
     subprocess.run(['git', 'init', '-q', str(fixture)], check=True)
     subprocess.run(['git', '-C', str(fixture), '-c', 'user.name=CI', '-c', 'user.email=ci@example.invalid',
                     'commit', '--allow-empty', '-qm', 'Fixture'], check=True)
-    env = dict(os.environ, BB_DATA_DIR=str(data), BB_SERVER_URL='http://127.0.0.1:39756', BB_TELEMETRY='0',
+    env = dict(os.environ, ISKRA_TEST_MARKERS=str(root), BB_DATA_DIR=str(data), BB_SERVER_URL='http://127.0.0.1:39756', BB_TELEMETRY='0',
                NODE_OPTIONS='--require "' + (repo / 'tests/cloud-fixture.cjs').as_posix() + '"')
 
     def cli(*args, value=None, timeout=60):
@@ -48,6 +50,30 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp:
         cli('plugin', 'install', str(repo), '--yes')
         project = cli('project', 'create', '--machine', host, '--root', str(fixture), '--name', 'Iskra test')['id']
 
+        def check_delegation():
+            config = root / 'claude-config'
+            config.mkdir()
+            # Configure only this isolated bb project and its Claude Code subprocess.
+            for name, value in {
+                'ANTHROPIC_BASE_URL': api_url, 'ANTHROPIC_API_KEY': 'bb-test-key',
+                'CLAUDE_CONFIG_DIR': str(config), 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
+                'BB_CLAUDE_CODE_EXECUTABLE': str(Path(sys.argv[2]).resolve()),
+            }.items():
+                cli('machine', 'env', 'set', name, '--project', project, value=value)
+            parent = cli('thread', 'spawn', '--project', project, '--machine', host, '--environment',
+                         str(fixture), '--provider', 'claude-code', '--permission-mode', 'full',
+                         '--prompt', 'Попроси Искру: ' + QUESTION)['id']
+            result = wait_turn(parent, 1)
+            assert not result.get('error'), result
+            reply = output(parent)
+            children = [t for t in cli('thread', 'list', '--project', project, '--include-hidden')
+                        if t.get('parentThreadId') == parent]
+            assert len(children) == 1 and children[0]['providerId'] == 'iskra', reply
+            child = children[0]['id']
+            assert output(child) == 'first ' + QUESTION
+            assert output(child) in reply and '@thread:' + child in reply, reply
+            print('PASS: Claude Code delegated through bb and returned the child answer and link')
+
         def configure(key):
             config = cli('machine', 'env', 'set', 'ISKRA_API_KEY', '--project', project, value=key)
             assert config['variables'][0]['value'] is None
@@ -57,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp:
                        str(fixture), '--provider', 'iskra', '--prompt', message)['id']
 
         def wait_turn(thread, number):
-            deadline = time.monotonic() + 55
+            deadline = time.monotonic() + 90
             while time.monotonic() < deadline:
                 events = cli('thread', 'log', thread, '--all')
                 completed = [e['data'] for e in events if e['type'] == 'turn/completed']
@@ -65,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp:
                     assert all(k not in json.dumps(events) for k in keys)
                     return completed[number-1]
                 time.sleep(0.5)
-            raise RuntimeError(f'No completion for turn {number}')
+            raise RuntimeError(f'No completion for turn {number}: {[e["type"] for e in events][-15:]}')
 
         def follow(thread, message):
             cli('thread', 'tell', thread, message)
@@ -73,8 +99,30 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp:
         def output(thread):
             return cli('thread', 'output', thread)['output'].strip()
 
+        def check_stop():
+            waiting = spawn('wait-for-stop-1')
+            deadline = time.monotonic() + 40
+            while not (root / 'wait-for-stop-1').exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('The cloud did not receive the initial request: ' + str([e['data'].get('error') for e in cli('thread', 'log', waiting, '--all') if e['type'] == 'turn/completed']))
+                time.sleep(0.1)
+            clarification = 'Please keep this clarification 🪐'
+            delivery = cli('thread', 'tell', waiting, clarification, '--mode', 'steer')
+            assert delivery['delivery'] == 'queued', delivery
+            row = delivery['queuedMessage']
+            cli('thread', 'stop', waiting)
+            cli('thread', 'wait', waiting, '--status', 'idle', '--timeout', '40s')
+            remaining = cli('thread', 'queue', 'list', waiting)
+            assert [r['id'] for r in remaining] == [row['id']], remaining
+            cli('thread', 'queue', 'send', waiting, row['id'])
+            assert not wait_turn(waiting, 2).get('error')
+            assert output(waiting) == 'first ' + clarification
+            assert not cli('thread', 'queue', 'list', waiting)
+            print('PASS: Stop keeps the clarification in the bb queue and Send delivers it')
+
         keys = ['isk_' + c*43 for c in 'ab']
         configure(keys[0])
+        check_stop()
         thread = spawn('hello')
         assert not wait_turn(thread, 1).get('error')
         assert output(thread) == 'first hello'
@@ -101,6 +149,8 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp:
         configure('')
         follow(another, 'empty override')
         assert 'Environment variables' in wait_turn(another, 4)['error']['message']
+        configure(keys[0])
+        check_delegation()
         for path in [data / 'bb.db', data / 'bb.db-wal', *data.glob('plugins/iskra/bridge-data/*.json')]:
             if path.exists():
                 contents = path.read_bytes()

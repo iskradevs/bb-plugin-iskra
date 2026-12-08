@@ -12,6 +12,13 @@ if (original) {
     if (url.pathname !== '/api/openai/v1/chat/completions') throw new Error('Unexpected cloud endpoint');
     const body = JSON.parse(init.body);
     const text = body.messages.at(-1).content;
+    if (text.startsWith('wait-for-stop-')) {
+      const fs = require('node:fs/promises');
+      const path = require('node:path');
+      const { setTimeout } = require('node:timers/promises');
+      await fs.writeFile(path.join(process.env.ISKRA_TEST_MARKERS, text), '');
+      await setTimeout(60000, undefined, { signal: init.signal });
+    }
     const answer = (body.conversation_id === 'fixture-id' ? 'again ' : 'first ') + text;
     return Response.json({ conversation_id: 'fixture-id', choices: [{ message: { content: answer } }] });
   };

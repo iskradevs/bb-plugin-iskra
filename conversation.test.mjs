@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chatTurn } from './conversation.mjs';
@@ -107,8 +107,11 @@ test('Stop cancels a busy wait before another request or history write', async t
 });
 
 test('expiry restores the newest 99 complete turns, preserving the original question', async t => {
-  const { send } = await fixture(t);
+  const { args, send } = await fixture(t);
   for (let i = 1; i <= 105; i++) await send('вопрос ' + i, async () => ok('old', 'ответ ' + i));
+  const [file] = await readdir(args.dir);
+  const saved = JSON.parse(await readFile(join(args.dir, file), 'utf8'));
+  assert.equal(saved.messages.length, 198);
   let restored;
   await send('продолжай', async body => {
     if (body.conversation_id) return error('conversation_expired', 404);
@@ -153,7 +156,7 @@ test('connection guidance matches the owner of the persisted thread', async t =>
     request: async () => assert.fail('must not send old history') }), /другой ключ/);
 });
 
-test('expiry omits an older oversized pair without changing the saved history', async t => {
+test('a large older pair drops out of both the restore window and the saved history', async t => {
   const { args, send } = await fixture(t);
   const large = 'Ж'.repeat(1024 * 1024 + 1);
   await send(large, async () => ok('old', 'Принято'));
@@ -165,6 +168,44 @@ test('expiry omits an older oversized pair without changing the saved history', 
   });
   const [file] = await readdir(args.dir);
   const state = JSON.parse(await readFile(join(args.dir, file), 'utf8'));
-  assert.equal(state.messages.length, 6);
-  assert.deepEqual(state.messages[0], user(large));
+  assert.equal(state.messages.length, 4);
+  assert.deepEqual(state.messages[0], user('Последняя метка'));
+});
+
+test('gateway errors preserve their HTTP status and malformed success responses are explained', async t => {
+  const { send } = await fixture(t);
+  await assert.rejects(send('question', async () => new Response('<html>unavailable', { status: 502 })), /HTTP 502/);
+  await assert.rejects(send('question', async () => new Response(null, { status: 401 })), /chat:run/);
+  await assert.rejects(send('question', async () => new Response('broken')), /ответ.*Искры/i);
+});
+
+test('damaged history stays intact, blocks cloud calls and explains recovery', async t => {
+  const { args, send } = await fixture(t);
+  await send('first', async () => ok('cloud', 'answer'));
+  const [file] = await readdir(args.dir);
+  const path = join(args.dir, file);
+  const original = JSON.parse(await readFile(path, 'utf8'));
+  for (const damaged of ['{', 'null', JSON.stringify({ ...original, messages: [assistant('orphan')] })]) {
+    await writeFile(path, damaged);
+    await assert.rejects(send('second', () => assert.fail('unexpected cloud call')), /истори.*новый тред/i);
+    assert.equal(await readFile(path, 'utf8'), damaged);
+  }
+});
+
+test('v0.3.0 history migrates on a successful turn and preserves the conversation', async t => {
+  const { args, send } = await fixture(t);
+  await send('first', async () => ok('cloud', 'answer'));
+  const [file] = await readdir(args.dir);
+  const path = join(args.dir, file);
+  const state = JSON.parse(await readFile(path, 'utf8'));
+  state.messages = Array.from({ length: 125 }, (_, i) => [user(String(i)), assistant(String(i))]).flat();
+  await writeFile(path, JSON.stringify(state));
+  await send('next', async body => {
+    assert.equal(body.conversation_id, 'cloud');
+    return ok('cloud', 'latest');
+  });
+  const saved = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(saved.messages.length, 198);
+  assert.deepEqual(saved.messages[0], user('27'));
+  assert.equal(saved.owner, state.owner);
 });

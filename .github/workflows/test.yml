@@ -17,7 +17,7 @@ jobs:
           node-version: '24'
       - run: npm ci
       - run: npm test
-      - name: Install bb 0.51.0
-        run: npm install --prefix "${{ runner.temp }}/iskra-bb" bb-app@0.51.0
+      - name: Install bb and Claude Code
+        run: npm install --prefix "${{ runner.temp }}/iskra-bb" bb-app@0.51.0 @anthropic-ai/claude-code@2.1.337
       - name: Start bb and exercise the installed provider
-        run: python tests/bb_smoke.py "${{ runner.temp }}/iskra-bb/node_modules/bb-app"
+        run: python tests/bb_smoke.py "${{ runner.temp }}/iskra-bb/node_modules/bb-app" "${{ runner.temp }}/iskra-bb/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
