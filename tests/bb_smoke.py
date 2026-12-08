@@ -1,4 +1,5 @@
 """Run bb's catalog build, local install and thread flows against a synthetic cloud."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -120,6 +121,13 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
             cli('thread', 'stop', waiting)
             cli('thread', 'wait', waiting, '--status', 'idle', '--timeout', '40s')
             remaining = cli('thread', 'queue', 'list', waiting)
+            deadline = time.monotonic() + 10
+            while not remaining and time.monotonic() < deadline:
+                time.sleep(0.2)
+                remaining = cli('thread', 'queue', 'list', waiting)
+            if not remaining:
+                events = cli('thread', 'log', waiting, '--all')
+                raise AssertionError([(e['type'], e['data'].get('error')) for e in events][-20:])
             assert len(remaining) == 1 and clarification in json.dumps(remaining[0], ensure_ascii=False), remaining
             row = remaining[0]
             cli('thread', 'queue', 'send', waiting, row['id'])
@@ -128,10 +136,39 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
             assert not cli('thread', 'queue', 'list', waiting)
             print(f'PASS: {action} keeps the clarification in the bb queue and Send delivers it')
 
+        def check_recovery():
+            thread = spawn('first question')
+            assert not wait_turn(thread, 1).get('error')
+            state_path = data / 'plugins/iskra/bridge-data' / (hashlib.sha256(thread.encode()).hexdigest() + '.json')
+            original = state_path.read_bytes()
+            follow(thread, 'simulate bad gateway')
+            assert 'HTTP 502' in wait_turn(thread, 2)['error']['message']
+            assert state_path.read_bytes() == original
+
+            # Files from v0.3.0 can be larger than the restore budget.
+            state = json.loads(original)
+            state['messages'] *= 110
+            state_path.write_text(json.dumps(state), encoding='utf-8')
+            follow(thread, 'resume old conversation')
+            assert not wait_turn(thread, 3).get('error')
+            assert output(thread) == 'again resume old conversation'
+            compact = json.loads(state_path.read_bytes())
+            assert compact['conversation_id'] == state['conversation_id']
+            assert len(compact['messages']) == 198
+            assert compact['messages'][-1]['content'] == output(thread)
+
+            state_path.write_bytes(b'{"owner":')
+            follow(thread, 'resume damaged conversation')
+            message = wait_turn(thread, 4)['error']['message']
+            assert 'повреждена' in message and 'новый тред' in message, message
+            assert state_path.read_bytes() == b'{"owner":'
+            print('PASS: HTTP 502, legacy history compaction and damaged-state recovery guidance')
+
         keys = ['isk_' + c*43 for c in 'ab']
         configure(keys[0])
         for action in ('stop', 'send-now', 'finish'):
             check_queue(action)
+        check_recovery()
         thread = spawn('hello')
         assert not wait_turn(thread, 1).get('error')
         assert output(thread) == 'first hello'

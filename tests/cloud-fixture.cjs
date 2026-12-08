@@ -12,6 +12,7 @@ if (original) {
     if (url.pathname !== '/api/openai/v1/chat/completions') throw new Error('Unexpected cloud endpoint');
     const body = JSON.parse(init.body);
     const text = body.messages.at(-1).content;
+    if (text === 'simulate bad gateway') return new Response('<html>Bad gateway</html>', { status: 502 });
     if (text.startsWith('wait-for-stop-')) {
       const fs = require('node:fs/promises');
       const path = require('node:path');
