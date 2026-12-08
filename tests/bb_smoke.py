@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
                     raise RuntimeError('The cloud did not receive the initial request: ' + str([e['data'].get('error') for e in cli('thread', 'log', waiting, '--all') if e['type'] == 'turn/completed']))
                 time.sleep(0.1)
             clarification = 'Please keep this clarification 🪐'
-            delivery = cli('thread', 'tell', waiting, clarification, '--mode', 'steer')
+            delivery = cli('thread', 'tell', waiting, clarification, '--mode', 'steer', '--reasoning-level', 'hard')
             assert delivery['delivery'] == 'queued', delivery
             row = delivery['queuedMessage']
             if action == 'finish':
@@ -116,13 +116,20 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
                 assert not cli('thread', 'queue', 'list', waiting)
                 print('PASS: clarification delivered after natural completion')
                 return
+            gate = root / 'pause-queue-handoff'
             if action == 'send-now':
+                gate.touch()
                 cli('thread', 'queue', 'send', waiting, row['id'])
             cli('thread', 'stop', waiting)
             cli('thread', 'wait', waiting, '--status', 'idle', '--timeout', '40s')
+            if action == 'send-now':
+                gate.unlink()
             remaining = cli('thread', 'queue', 'list', waiting)
             deadline = time.monotonic() + 10
-            while not remaining and time.monotonic() < deadline:
+            def safely_queued():
+                return (len(remaining) == 1 and
+                        (action != 'send-now' or remaining[0]['waitingOn']['kind'] in ('thread-busy', 'plugin')))
+            while not safely_queued() and time.monotonic() < deadline:
                 time.sleep(0.2)
                 remaining = cli('thread', 'queue', 'list', waiting)
             if not remaining:
@@ -130,6 +137,7 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
                 raise AssertionError([(e['type'], e['data'].get('error')) for e in events][-20:])
             assert len(remaining) == 1 and clarification in json.dumps(remaining[0], ensure_ascii=False), remaining
             row = remaining[0]
+            assert safely_queued() and row['reasoningLevel'] == 'hard', row
             cli('thread', 'queue', 'send', waiting, row['id'])
             assert not wait_turn(waiting, 2).get('error')
             assert output(waiting) == 'first ' + clarification

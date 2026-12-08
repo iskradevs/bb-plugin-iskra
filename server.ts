@@ -2,12 +2,18 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { setupHint } from './credentials.mjs';
 import { levels, model } from './model.mjs';
 
+const stopped = 'Тред остановлен. Нажмите Send now, чтобы отправить уточнение.';
+
 export default function iskra(bb: BbPluginApi) {
   // Искра отвечает последовательно. Пусть уточнение хранится в очереди bb до следующего хода.
   bb.experimental_hooks.on('message.dispatch', async ({ requestedExecution, attempt, thread, queuedMessages }) => {
     if (requestedExecution.providerId !== 'iskra') return { action: 'proceed' };
     if (attempt === 'join-turn') {
       return { action: 'wait', reason: 'Искра готовит ответ на предыдущее сообщение.' };
+    }
+    if (queuedMessages.some(row => row.waitingOn?.kind === 'stopping' ||
+        (row.waitingOn?.kind === 'plugin' && row.waitingOn.pluginId === 'iskra' && row.waitingOn.reason === stopped))) {
+      return { action: 'wait', reason: stopped };
     }
     const held = queuedMessages.filter(row => row.waitingOn?.kind === 'plugin' && row.waitingOn.pluginId === 'iskra');
     if (held.length) {
@@ -16,7 +22,7 @@ export default function iskra(bb: BbPluginApi) {
       const [stop] = await bb.sdk.threads.events.list({ threadId: thread.id,
         types: ['system/thread/interrupted'], order: 'desc', limit: '1' });
       if (thread.status === 'stopping' || (stop && held.some(row => row.createdAt <= stop.createdAt))) {
-        return { action: 'wait', reason: 'Тред остановлен. Нажмите Send now, чтобы отправить уточнение.' };
+        return { action: 'wait', reason: stopped };
       }
     }
     return { action: 'proceed' };

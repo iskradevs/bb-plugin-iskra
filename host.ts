@@ -74,8 +74,7 @@ function inputText(input: PromptInput[]): string {
 async function enqueueBusyTurn(thread: string, turn: Turn, envVars?: Record<string, string>) {
   const text = inputText(turn.input);
   const env = experimental_buildProviderCliEnv(envVars);
-  const args = ['thread', 'tell', thread, '--mode', 'queue', '--message-file', '-', '--json'];
-  if (turn.reasoningLevel) args.push('--reasoning-level', turn.reasoningLevel);
+  const args = ['thread', 'queue', 'create', thread, '--message-file', '-', '--json'];
   const child = experimental_spawnPortableProcess({
     command: env.BB_CLI || 'bb', args, env, stdio: ['pipe', 'ignore', 'ignore'],
   });
