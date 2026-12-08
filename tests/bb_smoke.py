@@ -1,4 +1,5 @@
 """Run bb's catalog build, local install and thread flows against a synthetic cloud."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -120,10 +121,24 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
             if action == 'send-now':
                 gate.touch()
                 cli('thread', 'queue', 'send', waiting, row['id'])
-            cli('thread', 'stop', waiting)
+                # The host can serialize Stop behind the ongoing handoff. Release as
+                # soon as the server has seen Stop, before waiting for host completion.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    stop = pool.submit(cli, 'thread', 'stop', waiting)
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not stop.done():
+                            info = cli('thread', 'show', waiting)['thread']
+                            if info['status'] in ('stopping', 'idle'):
+                                break
+                            if time.monotonic() >= deadline:
+                                raise AssertionError('bb did not accept Stop during handoff')
+                    finally:
+                        gate.unlink()
+                    stop.result()
+            else:
+                cli('thread', 'stop', waiting)
             cli('thread', 'wait', waiting, '--status', 'idle', '--timeout', '40s')
-            if action == 'send-now':
-                gate.unlink()
             remaining = cli('thread', 'queue', 'list', waiting)
             deadline = time.monotonic() + 10
             def safely_queued():
