@@ -18,6 +18,7 @@ jobs:
           node-version: '24'
       - run: npm ci
       - run: npm test
+      - run: npx playwright-core install chromium --only-shell
       - name: Install bb and Claude Code
         run: npm install --prefix "${{ runner.temp }}/iskra-bb" bb-app@${{ matrix.bb }} @anthropic-ai/claude-code@2.1.337
       - name: Start bb and exercise the installed provider

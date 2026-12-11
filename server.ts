@@ -1,10 +1,27 @@
-import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { setupHint } from './credentials.mjs';
+import { defineRpcContract, type BbPluginApi } from '@get-bb/plugin-sdk';
+import { z } from 'zod';
+import { authorizeKey, keyErrorPrefix, setupHint } from './credentials.mjs';
 import { levels, model } from './model.mjs';
 
 const stopped = 'Тред остановлен. Нажмите Send now, чтобы отправить уточнение.';
 
+export const rpcContract = defineRpcContract({
+  verifyKey: {
+    input: z.object({ key: z.string().max(256) }).strict(),
+    output: z.union([z.object({ profileId: z.string() }), z.object({ error: z.string() })]),
+  },
+});
+
 export default function iskra(bb: BbPluginApi) {
+  bb.rpc.register(rpcContract, {
+    async verifyKey({ key }, { experimental_signal }) {
+      try {
+        return { profileId: await authorizeKey(key.trim(), fetch, experimental_signal) };
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : 'Не удалось проверить ключ.' };
+      }
+    },
+  });
   // Искра отвечает последовательно. Пусть уточнение хранится в очереди bb до следующего хода.
   bb.experimental_hooks.on('message.dispatch', async ({ requestedExecution, attempt, thread, queuedMessages }) => {
     if (requestedExecution.providerId !== 'iskra') return { action: 'proceed' };
@@ -39,7 +56,9 @@ export default function iskra(bb: BbPluginApi) {
       'Send the question and relevant text on stdin to: bb thread spawn --parent-self --provider iskra --project "$BB_PROJECT_ID" --environment "$BB_ENVIRONMENT_ID" --parent-notifications off --prompt-file - --json',
       'In PowerShell use "$env:BB_PROJECT_ID" and "$env:BB_ENVIRONMENT_ID" and UTF-8 for stdin.',
       'For a diff review, include the requested git diff itself. Iskra runs in the cloud and cannot read the local checkout.',
-      'Use the returned child id with bb thread wait and bb thread output. Report Iskra’s actual reply here with @thread:<id>. If the child fails, report the error.',
+      'Use the returned child id with bb thread wait and bb thread output. Report Iskra’s actual reply here with @thread:<id>.',
+      'If wait fails, inspect bb thread log <child-id> --all --json. Read the last turn/completed for this request. Only when data.status is failed and data.error.message starts with "' + keyErrorPrefix + '", tell the user to open «+ → Ключ Искры» in this project, connect their key, then repeat the request.',
+      'For other failures, timeouts or missing completion, report the actual status. Never ask for the key in chat, paste the log, treat an error as an answer, or retry the task automatically.',
     ].join('\n'),
   }));
 
@@ -47,6 +66,7 @@ export default function iskra(bb: BbPluginApi) {
     id: 'iskra',
     displayName: 'Искра',
     icon: './assets/iskra.svg',
+    extensionKinds: { 'key-help': { state: z.string().nullable() } },
     strings: {
       signInHint: setupHint,
       expiredHint: setupHint,

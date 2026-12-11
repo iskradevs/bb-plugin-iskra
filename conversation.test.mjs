@@ -4,6 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chatTurn } from './conversation.mjs';
+import { KeySetupError } from './credentials.mjs';
 
 const user = content => ({ role: 'user', content });
 const assistant = content => ({ role: 'assistant', content });
@@ -11,6 +12,16 @@ const ok = (id, content) => Response.json({
   conversation_id: id, choices: [{ message: assistant(content) }],
 });
 const error = (code, status) => Response.json({ error: { code } }, { status });
+
+test('only an invalid token or a confirmed missing chat scope produces key setup guidance', async t => {
+  const { send } = await fixture(t);
+  for (const [status, code, expectsKeyHelp] of [[401, 'invalid_api_key', true],
+    [403, 'scope_not_granted', true], [403, 'forbidden', false], [504, 'timeout', false]]) {
+    await assert.rejects(send('question', () => error(code, status)), reason =>
+      (reason instanceof KeySetupError) === expectsKeyHelp &&
+      reason.message.startsWith('Проверьте ключ Искры') === expectsKeyHelp);
+  }
+});
 
 test('reopens the same thread, isolates another and restores text only after confirmed expiry', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bb-iskra-'));

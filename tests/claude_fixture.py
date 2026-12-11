@@ -1,6 +1,7 @@
 """A loopback Messages API for exercising real Claude Code and its Bash tool in bb."""
 import json
 import re
+import shlex
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -27,12 +28,21 @@ def next_block(request):
     else:
         text = str(results[0]['content'])
         child = re.search(r'thr_[a-z0-9]+', text)
-        if not child or results[-1].get('is_error'):
+        if not child:
             return {'type': 'text', 'text': 'child command failed: ' + str(results[-1]['content'])[:500]}
         thread = child[0]
         if len(results) == 1:
             command = f'bb thread wait {thread} --timeout 60s --json && bb thread output {thread} --json'
             name = 'read'
+        elif len(results) == 2 and results[-1].get('is_error') and 'bb thread log <child-id> --all --json' in system:
+            read_reason = ('const events = JSON.parse(require("node:fs").readFileSync(0,"utf8"));'
+                           'const turn = events.filter(e => e.type === "turn/completed").at(-1)?.data;'
+                           'console.log(turn?.status === "failed" && turn.error?.message.startsWith("Проверьте ключ Искры")'
+                           ' ? "ISKRA_KEY_REQUIRED" : "OTHER_FAILURE")')
+            command = f'bb thread log {thread} --all --json | node -e {shlex.quote(read_reason)}'
+            name = 'diagnose'
+        elif len(results) == 3 and not results[-1].get('is_error') and 'ISKRA_KEY_REQUIRED' in str(results[-1]['content']):
+            return {'type': 'text', 'text': 'Откройте + → Ключ Искры и повторите поручение.'}
         else:
             reply = 'first ' + QUESTION
             if reply not in str(results[-1]['content']):
