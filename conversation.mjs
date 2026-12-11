@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { setupHint } from './credentials.mjs';
+import { KeySetupError } from './credentials.mjs';
 import { executionFields } from './model.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const maxHistoryTurns = 99;
 const maxHistoryBytes = 2 * 1024 * 1024;
+export class ThreadKeyMismatchError extends Error {}
 
 async function readState(path, owner) {
   let raw;
@@ -100,17 +101,19 @@ async function submit(request, body, signal, onBusy) {
 }
 
 /** @param {{dir: string, thread: string, message: string, credential: string,
- * request: (body: object) => Promise<Response>, signal?: AbortSignal, reasoningLevel?: string, onBusy?: () => void}} options */
-export async function chatTurn({ dir, thread, message, credential, request, signal, reasoningLevel, onBusy }) {
+ * request: (body: object) => Promise<Response>, signal?: AbortSignal, reasoningLevel?: string, onBusy?: () => void, onSend?: () => void}} options */
+export async function chatTurn({ dir, thread, message, credential, request, signal, reasoningLevel, onBusy, onSend }) {
   const path = join(dir, digest(thread) + '.json');
   const owner = digest(credential);
   const state = await readState(path, owner);
   if (state.owner !== owner) {
-    throw new Error('В этом треде использовался другой ключ Искры. Откройте новый тред или верните прежний ключ.');
+    throw new ThreadKeyMismatchError('В этом треде использовался другой ключ Искры. Откройте новый тред или верните прежний ключ.');
   }
 
   const user = { role: 'user', content: message };
   const options = { model: 'iskra', ...executionFields(reasoningLevel) };
+  signal?.throwIfAborted();
+  onSend?.();
   let { response, data } = await submit(request, {
     ...options, messages: [user], conversation_id: state.conversation_id,
   }, signal, onBusy);
@@ -119,8 +122,8 @@ export async function chatTurn({ dir, thread, message, credential, request, sign
       ...options, messages: [...historyWindow(state.messages), user],
     }, signal, onBusy));
   }
-  if (response.status === 401 || response.status === 403) {
-    throw new Error('Проверьте срок действия ключа и право chat:run. ' + setupHint);
+  if (response.status === 401 || (response.status === 403 && data?.error?.code === 'scope_not_granted')) {
+    throw new KeySetupError('Облако отклонило запрос. После подключения отправьте вопрос заново. Continue не повторит вопрос.');
   }
   if (!response.ok) {
     throw new Error('Искра вернула HTTP ' + response.status + ' (' + (data?.error?.code || 'ошибка API') + ').');

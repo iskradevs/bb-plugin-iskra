@@ -13,6 +13,7 @@ from claude_fixture import QUESTION, local_claude_api
 
 repo = Path(__file__).resolve().parents[1]
 dist = Path(sys.argv[1]).resolve() / 'dist'
+bb_version = json.loads((dist.parent / 'package.json').read_text(encoding='utf-8'))['version']
 node = 'node'
 
 with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_api() as api_url:
@@ -58,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
         cli('plugin', 'install', str(repo), '--yes')
         project = cli('project', 'create', '--machine', host, '--root', str(fixture), '--name', 'Iskra test')['id']
 
-        def check_delegation():
+        def check_delegation(key_missing=False):
             parent = cli('thread', 'spawn', '--project', project, '--machine', host, '--environment',
                          str(fixture), '--provider', 'claude-code', '--model', 'sonnet', '--permission-mode', 'full',
                          '--prompt', 'Попроси Искру: ' + QUESTION)['id']
@@ -69,9 +70,14 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
                         if t.get('parentThreadId') == parent]
             assert len(children) == 1 and children[0]['providerId'] == 'iskra', reply
             child = children[0]['id']
-            assert output(child) == 'first ' + QUESTION
-            assert output(child) in reply and '@thread:' + child in reply, reply
-            print('PASS: Claude Code delegated through bb and returned the child answer and link')
+            if key_missing:
+                assert wait_turn(child, 1)['error']['message'].startswith('Проверьте ключ Искры')
+                assert 'Ключ Искры' in reply and 'first ' + QUESTION not in reply, reply
+            else:
+                assert output(child) == 'first ' + QUESTION
+                assert output(child) in reply and '@thread:' + child in reply, reply
+            print('PASS: Claude Code reported the missing key' if key_missing else
+                  'PASS: Claude Code delegated through bb and returned the child answer and link')
 
         def configure(key):
             config = cli('machine', 'env', 'set', 'ISKRA_API_KEY', '--project', project, value=key)
@@ -100,6 +106,8 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
 
         def check_queue(action):
             marker = 'wait-for-stop-' + action
+            if action == 'preaccept':
+                (root / 'pause-history-read').touch()
             waiting = spawn(marker)
             deadline = time.monotonic() + 40
             while not (root / marker).exists():
@@ -138,6 +146,8 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
                     stop.result()
             else:
                 cli('thread', 'stop', waiting)
+            if action == 'preaccept':
+                (root / 'pause-history-read').unlink()
             cli('thread', 'wait', waiting, '--status', 'idle', '--timeout', '40s')
             remaining = cli('thread', 'queue', 'list', waiting)
             deadline = time.monotonic() + 10
@@ -153,10 +163,14 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
             assert len(remaining) == 1 and clarification in json.dumps(remaining[0], ensure_ascii=False), remaining
             row = remaining[0]
             assert safely_queued() and row['reasoningLevel'] == 'hard', row
+            if action == 'preaccept':
+                events = cli('thread', 'log', waiting, '--all')
+                assert not any(e['type'] == 'turn/input/accepted' for e in events)
             cli('thread', 'queue', 'send', waiting, row['id'])
             assert not wait_turn(waiting, 2).get('error')
             assert output(waiting) == 'first ' + clarification
             assert not cli('thread', 'queue', 'list', waiting)
+            assert not (root / 'sent-after-stop').exists()
             print(f'PASS: {action} keeps the clarification in the bb queue and Send delivers it')
 
         def check_recovery():
@@ -188,8 +202,37 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
             print('PASS: HTTP 502, legacy history compaction and damaged-state recovery guidance')
 
         keys = ['isk_' + c*43 for c in 'ab']
+        configure('')
+        blocked = spawn('first question before setup')
+        reason = wait_turn(blocked, 1)['error']['message']
+        assert reason.startswith('Проверьте ключ Искры') and '+ → Ключ Искры' in reason
+        events = cli('thread', 'log', blocked, '--all')
+        assert any(e['type'] == 'provider/warning' and e['data'].get('summary') == reason for e in events)
+        assert not any(e['type'] == 'turn/input/accepted' for e in events)
+        check_delegation(key_missing=True)
+        ui_thread = spawn('Original question before setup')
+        assert wait_turn(ui_thread, 1).get('error')
+        parent = cli('thread', 'spawn', '--project', project, '--machine', host, '--environment',
+                     str(fixture), '--provider', 'claude-code', '--model', 'sonnet', '--prompt', 'UI fixture')['id']
+        assert not wait_turn(parent, 1).get('error')
+        cli('machine', 'env', 'unset', 'ISKRA_API_KEY', '--project', project)
+        subprocess.run([node, str(repo / 'tests/key-ui.mjs'), env['BB_SERVER_URL'], project, ui_thread, parent, bb_version],
+                       env=env, check=True, timeout=100)
+        follow(ui_thread, '/iskra-connect')
+        assert not wait_turn(ui_thread, 3).get('error') and '1234abcd' in output(ui_thread)
+        cli('machine', 'env', 'unset', 'ISKRA_API_KEY', '--project', project)
+        follow(ui_thread, '/iskra-connect')
+        assert not wait_turn(ui_thread, 4).get('error') and 'bbbb5678' in output(ui_thread)
         configure(keys[0])
-        for action in ('stop', 'send-now', 'finish'):
+        cli('thread', 'retry', blocked)
+        assert not wait_turn(blocked, 2).get('error')
+        assert output(blocked) == 'first first question before setup'
+        follow(blocked, 'simulate policy refusal')
+        assert not wait_turn(blocked, 3)['error']['message'].startswith('Проверьте ключ Искры')
+        follow(blocked, 'simulate revoked key')
+        revoked = wait_turn(blocked, 4)['error']['message']
+        assert revoked.startswith('Проверьте ключ Искры') and 'Continue' in revoked
+        for action in ('preaccept', 'stop', 'send-now', 'finish'):
             check_queue(action)
         check_recovery()
         thread = spawn('hello')
@@ -200,7 +243,7 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
         assert output(thread) == 'again follow-up'
         follow(thread, '/iskra-connect')
         assert not wait_turn(thread, 3).get('error')
-        assert 'подключена' in output(thread)
+        assert 'подключена' in output(thread) and '1234abcd' in output(thread)
         configure(keys[1])
         follow(thread, 'rotated')
         assert 'другой ключ' in wait_turn(thread, 4)['error']['message']
@@ -217,10 +260,11 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
         assert output(another) == 'again inherited'
         configure('')
         follow(another, 'empty override')
-        assert 'Environment variables' in wait_turn(another, 4)['error']['message']
+        assert '+ → Ключ Искры' in wait_turn(another, 4)['error']['message']
         configure(keys[0])
         check_delegation()
-        for path in [data / 'bb.db', data / 'bb.db-wal', *data.glob('plugins/iskra/bridge-data/*.json')]:
+        for path in [data / 'bb.db', data / 'bb.db-wal', *data.glob('plugins/iskra/bridge-data/*.json'), *data.glob('plugins/iskra/logs/*.log'),
+                     *data.glob('logs/*.log'), root / 'bb.log']:
             if path.exists():
                 contents = path.read_bytes()
                 assert all(key.encode() not in contents for key in keys), f'Unmasked test key in {path.name}'

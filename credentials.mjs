@@ -9,7 +9,14 @@ const security = '/usr/bin/security';
 const account = 'bb-plugin-iskra';
 const service = 'bb-iskra';
 const keyFormat = /^isk_[A-Za-z0-9_-]{43}$/;
-export const setupHint = 'В bb откройте Settings → Environment variables, выберите проект и добавьте ISKRA_API_KEY. Нужен личный ключ с правом chat:run из https://cloud.iskrabot.ru/settings/api-keys. Затем повторите запрос.';
+export const keyErrorPrefix = 'Проверьте ключ Искры';
+export const setupHint = 'Откройте + → Ключ Искры, подключите личный ключ с правом chat:run и повторите вопрос.';
+
+export class KeySetupError extends Error {
+  constructor(reason) {
+    super(keyErrorPrefix + '. ' + reason + ' ' + setupHint);
+  }
+}
 
 async function findPassword(name, accountName) {
   const args = ['find-generic-password', '-s', name, '-w'];
@@ -43,7 +50,7 @@ async function legacyMacKey() {
 export async function savedKey(configured, fallback = legacyMacKey) {
   const key = configured === undefined ? await fallback() : configured.trim();
   if (!key) return null;
-  if (!keyFormat.test(key)) throw new Error('Неверный формат API-ключа Искры. ' + setupHint);
+  if (!keyFormat.test(key)) throw new KeySetupError('Неверный формат API-ключа.');
   return key;
 }
 
@@ -61,7 +68,12 @@ export async function authorizeKey(key, request = fetch, signal = undefined) {
     throw new Error('Не удалось связаться с облачной Искрой. Проверьте соединение.');
   }
   if (response.status === 401) throw new Error('Искра отклонила ключ. Выпустите новый в настройках Искры.');
-  if (response.status === 403) throw new Error('У ключа отсутствует право chat:run.');
+  if (response.status === 403) {
+    const problem = await response.json().catch(() => null);
+    if (problem?.code === 'scope_not_granted') throw new Error('У ключа отсутствует право chat:run.');
+    if (problem?.code === 'own_api_key_required') throw new Error('Нужен собственный личный API-ключ Искры.');
+    throw new Error('Искра запретила доступ (HTTP 403).');
+  }
   if (!response.ok) throw new Error('Ошибка проверки доступа к Искре (HTTP ' + response.status + ').');
   let profile;
   try {
@@ -73,4 +85,7 @@ export async function authorizeKey(key, request = fetch, signal = undefined) {
   if (!Array.isArray(profile?.scopes) || !profile.scopes.includes('chat:run')) {
     throw new Error('У ключа отсутствует право chat:run.');
   }
+  if (typeof profile.profile_id !== 'string' || !profile.profile_id.trim() ||
+      profile.profile_id.includes(key)) throw new Error('Искра не подтвердила ID профиля.');
+  return profile.profile_id;
 }

@@ -5,9 +5,9 @@ import {
   threadResumeParamsSchema, threadStartParamsSchema, threadStopParamsSchema, turnStartParamsSchema,
   turnSteerParamsSchema, type PromptInput, type ProviderHealth, type ThreadDelta,
 } from '@get-bb/plugin-sdk/provider-bridge';
-import { chatTurn, connectedThreadHint } from './conversation.mjs';
+import { chatTurn, connectedThreadHint, ThreadKeyMismatchError } from './conversation.mjs';
 import { model } from './model.mjs';
-import { authorizeKey, savedKey, setupHint } from './credentials.mjs';
+import { authorizeKey, KeySetupError, savedKey, setupHint } from './credentials.mjs';
 
 const io = createBridgeIo();
 const api = 'https://cloud.iskrabot.ru/api/openai/v1';
@@ -31,15 +31,19 @@ async function readHealth(configured?: string): Promise<ProviderHealth> {
   }
 }
 
-async function reply(session: Session, message: string, signal: AbortSignal, reasoningLevel?: string, configured?: string): Promise<string> {
+async function reply(session: Session, message: string, signal: AbortSignal, onSend: () => void, reasoningLevel?: string, configured?: string): Promise<string> {
   const credential = await savedKey(configured);
-  if (!credential) throw new Error(setupHint);
+  signal.throwIfAborted();
+  if (!credential) throw new KeySetupError('Ключ не задан.');
   if (message.trim() === '/' + connectCommand) {
-    await authorizeKey(credential, fetch, signal);
-    return connectedThreadHint({ dir: dataDir, thread: session.thread, credential });
+    const profileId = await authorizeKey(credential, fetch, signal);
+    const hint = await connectedThreadHint({ dir: dataDir, thread: session.thread, credential });
+    signal.throwIfAborted();
+    onSend();
+    return hint + ' ID профиля ' + profileId.slice(-8) + '.';
   }
   return chatTurn({
-    dir: dataDir, thread: session.thread, message, credential, signal, reasoningLevel,
+    dir: dataDir, thread: session.thread, message, credential, signal, reasoningLevel, onSend,
     onBusy: () => emit(session, { kind: 'provider.warning',
       summary: 'Искра ещё готовит предыдущий ответ. Текущий вопрос отправится автоматически.' }),
     request: (body: unknown) => fetch(api + '/chat/completions', {
@@ -90,11 +94,15 @@ async function enqueueBusyTurn(thread: string, turn: Turn, envVars?: Record<stri
 async function runTurn(session: Session, turn: Turn) {
   const active = new AbortController();
   session.active = active;
-  if (turn.clientRequestId) emit(session, { kind: 'input.accepted', clientRequestId: turn.clientRequestId });
-  emit(session, { kind: 'turn.open' });
+  emit(session, { kind: 'turn.open' },
+    { kind: 'extension.state', extensionKind: 'iskra/key-help', payload: null });
+  let checkingConnection = false;
   try {
     const message = inputText(turn.input);
-    const text = await reply(session, message, active.signal, turn.reasoningLevel, turn.configuredKey);
+    checkingConnection = message.trim() === '/' + connectCommand;
+    const text = await reply(session, message, active.signal, () => {
+      if (turn.clientRequestId) emit(session, { kind: 'input.accepted', clientRequestId: turn.clientRequestId });
+    }, turn.reasoningLevel, turn.configuredKey);
     if (!active.signal.aborted) {
       const key = { channel: 'assistant' };
       emit(session,
@@ -104,8 +112,12 @@ async function runTurn(session: Session, turn: Turn) {
     }
   } catch (error) {
     if (!active.signal.aborted) {
-      emit(session, { kind: 'turn.boundary', status: 'failed',
-        error: { message: error instanceof Error ? error.message : 'Ошибка обращения к Искре.' } });
+      const message = error instanceof Error ? error.message : 'Ошибка обращения к Искре.';
+      if (error instanceof KeySetupError || error instanceof ThreadKeyMismatchError || checkingConnection) {
+        emit(session, { kind: 'provider.warning', summary: message },
+          { kind: 'extension.state', extensionKind: 'iskra/key-help', payload: message });
+      }
+      emit(session, { kind: 'turn.boundary', status: 'failed', error: { message } });
     }
   } finally {
     session.active = undefined;
