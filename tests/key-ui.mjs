@@ -29,10 +29,17 @@ try {
     await page.goto(origin + '/projects/' + project + '/threads/' + id);
     await editor.waitFor();
   };
+  async function prepareDraft() {
+    // bb mounts the editor before loading the provider and plugin contributions.
+    // Opening the menu or palette during that update can dismiss it before activation.
+    await editor.waitFor();
+    await page.waitForLoadState('networkidle');
+    await editor.fill(draft);
+  }
   await page.goto(origin + '/projects/' + project);
-  await editor.fill(draft);
+  await prepareDraft();
   await page.getByRole('button', { name: 'Prompt actions' }).click();
-  const feedback = page.getByText('Обратная связь об Искре', { exact: false });
+  const feedback = page.getByRole('menuitem', { name: /Обратная связь об Искре/ });
   await feedback.waitFor();
   async function checkOpened(activate) {
     await Promise.all([
@@ -45,7 +52,7 @@ try {
   }
   await checkOpened(() => feedback.click());
   await visit(parent);
-  await editor.fill(draft);
+  await prepareDraft();
   await page.keyboard.press('ControlOrMeta+Shift+p');
   const search = page.getByPlaceholder('Search commands…');
   await search.fill('Обратная связь об Искре');
