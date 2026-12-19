@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.request import urlopen
 
 from claude_fixture import QUESTION, local_claude_api
 
@@ -104,31 +105,67 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
         def output(thread):
             return cli('thread', 'output', thread)['output'].strip()
 
+        def wait_marker(thread, marker, timeout=40):
+            deadline = time.monotonic() + timeout
+            while not (root / marker).exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'Missing {marker}: ' + str([e['data'].get('error') for e in cli('thread', 'log', thread, '--all') if e['type'] == 'turn/completed']))
+                time.sleep(0.1)
+
+        def check_handoff(thread):
+            events = cli('thread', 'log', thread, '--all')
+            [steer] = [e['data'] for e in events if e['type'] == 'client/turn/requested'
+                       and e['data']['target'].get('expectedTurnId')]
+            [ack] = [e for e in events if e['type'] == 'turn/input/accepted'
+                     and e['data']['clientRequestId'] == steer['requestId']]
+            assert ack['scope']['turnId'] == steer['target']['expectedTurnId']
+            assert ack['seq'] < next(e['seq'] for e in events if e['type'] == 'turn/completed')
+
         def check_queue(action):
             marker = 'wait-for-stop-' + action
             if action == 'preaccept':
                 (root / 'pause-history-read').touch()
             waiting = spawn(marker)
-            deadline = time.monotonic() + 40
-            while not (root / marker).exists():
-                if time.monotonic() >= deadline:
-                    raise RuntimeError('The cloud did not receive the initial request: ' + str([e['data'].get('error') for e in cli('thread', 'log', waiting, '--all') if e['type'] == 'turn/completed']))
-                time.sleep(0.1)
-            clarification = 'Please keep this clarification 🪐'
+            wait_marker(waiting, marker)
+            clarification = 'Please keep this clarification 🪐 ' + action
+            sent = root / 'clarifications'
             delivery = cli('thread', 'tell', waiting, clarification, '--mode', 'steer', '--reasoning-level', 'hard')
             assert delivery['delivery'] == 'queued', delivery
             row = delivery['queuedMessage']
-            if action == 'finish':
+            gate = root / 'pause-queue-handoff'
+            if action in ('send-now', 'handoff'):
+                gate.touch()
+            if action in ('delete', 'send-now', 'handoff'):
+                cli('thread', 'queue', 'send', waiting, row['id'])
+            if action in ('send-now', 'handoff'):
+                started = gate.with_suffix('.started')
+                wait_marker(waiting, started, timeout=6)
+                started.unlink()
+            if action in ('finish', 'handoff'):
                 (root / (marker + '.release')).touch()
+                if action == 'handoff':
+                    # The first answer is saved while the local queue command is still blocked.
+                    state = data / 'plugins/iskra/bridge-data' / (hashlib.sha256(waiting.encode()).hexdigest() + '.json')
+                    try:
+                        wait_marker(waiting, state, timeout=6)
+                    finally:
+                        gate.unlink()
                 assert not wait_turn(waiting, 2).get('error')
                 assert output(waiting) == 'again ' + clarification
+                assert sent.read_text(encoding='utf-8').splitlines().count(clarification) == 1
                 assert not cli('thread', 'queue', 'list', waiting)
-                print('PASS: clarification delivered after natural completion')
+                if action == 'handoff':
+                    check_handoff(waiting)
+                print(f'PASS: {action} delivers one clarification after natural completion')
                 return
-            gate = root / 'pause-queue-handoff'
-            if action == 'send-now':
-                gate.touch()
-                cli('thread', 'queue', 'send', waiting, row['id'])
+            if action == 'delete':
+                deadline = time.monotonic() + 15
+                while not any(r['id'] != row['id'] for r in cli('thread', 'queue', 'list', waiting)):
+                    if time.monotonic() >= deadline:
+                        raise AssertionError('Send now did not return the clarification to the queue')
+                    time.sleep(0.1)
+                cli('thread', 'stop', waiting)
+            elif action == 'send-now':
                 # The host can serialize Stop behind the ongoing handoff. Release as
                 # soon as the server has seen Stop, before waiting for host completion.
                 with ThreadPoolExecutor(max_workers=1) as pool:
@@ -163,12 +200,32 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
             assert len(remaining) == 1 and clarification in json.dumps(remaining[0], ensure_ascii=False), remaining
             row = remaining[0]
             assert safely_queued() and row['reasoningLevel'] == 'hard', row
+            if action == 'delete':
+                cli('thread', 'queue', 'delete', waiting, row['id'])
+                next_marker = 'wait-for-stop-next'
+                follow(waiting, next_marker)
+                wait_marker(waiting, next_marker)
+                # bb hides unresolved steers while idle. Inspect the next live turn.
+                with urlopen(env['BB_SERVER_URL'] + '/api/v1/threads/' + waiting + '/timeline', timeout=10) as response:
+                    timeline = json.load(response)
+                assert timeline['pendingSteers'] == [], timeline['pendingSteers']
+                assert not cli('thread', 'queue', 'list', waiting)
+                (root / (next_marker + '.release')).touch()
+                assert not wait_turn(waiting, 2).get('error')
+                assert output(waiting) == 'first ' + next_marker
+                assert not sent.exists() or clarification not in sent.read_text(encoding='utf-8').splitlines()
+                check_handoff(waiting)
+                print('PASS: deleted clarification stays out of the next active turn')
+                return
             if action == 'preaccept':
                 events = cli('thread', 'log', waiting, '--all')
                 assert not any(e['type'] == 'turn/input/accepted' for e in events)
             cli('thread', 'queue', 'send', waiting, row['id'])
             assert not wait_turn(waiting, 2).get('error')
             assert output(waiting) == 'first ' + clarification
+            assert sent.read_text(encoding='utf-8').splitlines().count(clarification) == 1
+            if action == 'send-now':
+                check_handoff(waiting)
             assert not cli('thread', 'queue', 'list', waiting)
             assert not (root / 'sent-after-stop').exists()
             print(f'PASS: {action} keeps the clarification in the bb queue and Send delivers it')
@@ -232,7 +289,7 @@ with tempfile.TemporaryDirectory(prefix='bb-iskra-e2e-') as tmp, local_claude_ap
         follow(blocked, 'simulate revoked key')
         revoked = wait_turn(blocked, 4)['error']['message']
         assert revoked.startswith('Проверьте ключ Искры') and 'Continue' in revoked
-        for action in ('preaccept', 'stop', 'send-now', 'finish'):
+        for action in ('delete', 'preaccept', 'stop', 'send-now', 'finish', 'handoff'):
             check_queue(action)
         check_recovery()
         thread = spawn('hello')
