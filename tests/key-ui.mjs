@@ -34,21 +34,23 @@ try {
   await page.getByRole('button', { name: 'Prompt actions' }).click();
   const feedback = page.getByText('Обратная связь об Искре', { exact: false });
   await feedback.waitFor();
-  async function checkOpened() {
+  async function checkOpened(activate) {
     await Promise.all([
       page.context().waitForEvent('response', { predicate: r => r.url().startsWith('https://cloud.iskrabot.ru/') }),
-      feedback.click(),
+      activate(),
     ]);
     assert.deepEqual(opened.splice(0), [feedbackUrl]);
     for (const tab of page.context().pages()) if (tab !== page) await tab.close();
     assert.equal(await editor.innerText(), draft);
   }
-  await checkOpened();
+  await checkOpened(() => feedback.click());
   await visit(parent);
   await editor.fill(draft);
   await page.keyboard.press('ControlOrMeta+Shift+p');
-  await page.getByPlaceholder('Search commands…').fill('Обратная связь об Искре');
-  await checkOpened();
+  const search = page.getByPlaceholder('Search commands…');
+  await search.fill('Обратная связь об Искре');
+  await page.getByRole('option', { name: /Обратная связь об Искре/, selected: true }).waitFor();
+  await checkOpened(() => search.press('Enter'));
   await page.getByRole('button', { name: 'Prompt actions' }).click();
   await page.getByText('Ключ Искры', { exact: true }).click();
   for (const url of [keysUrl, feedbackUrl]) {
