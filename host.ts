@@ -1,7 +1,7 @@
 import {
   BRIDGE_JSON_RPC_ERRORS as errors, BRIDGE_NOTIFICATION_METHODS, PROVIDER_BRIDGE_PROTOCOL_VERSION,
   THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_NOTIFICATION_METHOD, createBridgeIo, createBridgeLineHandler,
-  experimental_buildProviderCliEnv, experimental_spawnPortableProcess, experimental_defineProviderBridge, commandListParamsSchema, initializeParamsSchema, modelListParamsSchema, providerMaintenanceParamsSchema,
+  experimental_buildProviderCliEnv, experimental_killPortableProcess, experimental_spawnPortableProcess, experimental_defineProviderBridge, commandListParamsSchema, initializeParamsSchema, modelListParamsSchema, providerMaintenanceParamsSchema,
   threadResumeParamsSchema, threadStartParamsSchema, threadStopParamsSchema, turnStartParamsSchema,
   turnSteerParamsSchema, type PromptInput, type ProviderHealth, type ThreadDelta,
 } from '@get-bb/plugin-sdk/provider-bridge';
@@ -55,7 +55,7 @@ async function reply(session: Session, message: string, signal: AbortSignal, onS
 }
 
 type Turn = { input: PromptInput[]; clientRequestId?: string; reasoningLevel?: string; configuredKey?: string };
-type Session = { thread: string; active?: AbortController };
+type Session = { thread: string; active?: { controller: AbortController; handoffs: Set<Promise<void>> } };
 const sessions = new Map<string, Session>();
 function notify(method: string, params: unknown) {
   io.send({ jsonrpc: '2.0', method, params });
@@ -83,45 +83,58 @@ async function enqueueBusyTurn(thread: string, turn: Turn, envVars?: Record<stri
     command: env.BB_CLI || 'bb', args, env, stdio: ['pipe', 'ignore', 'ignore'],
   });
   await new Promise<void>((resolve, reject) => {
-    const fail = () => reject(new Error('bb не смог добавить уточнение в очередь. Повторите отправку.'));
-    child.on('error', fail);
-    child.once('close', code => code === 0 ? resolve() : fail());
+    const timer = setTimeout(() => {
+      reject(new Error('bb не подтвердил запись уточнения. Проверьте очередь перед повторной отправкой.'));
+      experimental_killPortableProcess(child, 'SIGKILL');
+    }, 8000);
+    const fail = () => {
+      clearTimeout(timer);
+      reject(new Error('bb не смог добавить уточнение в очередь. Повторите отправку.'));
+    };
+    child.once('error', fail);
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else fail();
+    });
     child.stdin!.on('error', fail);
     child.stdin!.end(text);
   });
 }
 
 async function runTurn(session: Session, turn: Turn) {
-  const active = new AbortController();
+  const active = { controller: new AbortController(), handoffs: new Set<Promise<void>>() };
+  const { signal } = active.controller;
   session.active = active;
   emit(session, { kind: 'turn.open' },
     { kind: 'extension.state', extensionKind: 'iskra/key-help', payload: null });
   let checkingConnection = false;
+  let end: ThreadDelta[];
   try {
     const message = inputText(turn.input);
     checkingConnection = message.trim() === '/' + connectCommand;
-    const text = await reply(session, message, active.signal, () => {
+    const text = await reply(session, message, signal, () => {
       if (turn.clientRequestId) emit(session, { kind: 'input.accepted', clientRequestId: turn.clientRequestId });
     }, turn.reasoningLevel, turn.configuredKey);
-    if (!active.signal.aborted) {
-      const key = { channel: 'assistant' };
-      emit(session,
-        { kind: 'item.textDelta', key, channel: 'agentMessage', text },
-        { kind: 'item.textClose', key, channel: 'agentMessage' },
-        { kind: 'turn.boundary', status: 'completed' });
-    }
+    const key = { channel: 'assistant' };
+    end = [
+      { kind: 'item.textDelta', key, channel: 'agentMessage', text },
+      { kind: 'item.textClose', key, channel: 'agentMessage' },
+      { kind: 'turn.boundary', status: 'completed' },
+    ];
   } catch (error) {
-    if (!active.signal.aborted) {
-      const message = error instanceof Error ? error.message : 'Ошибка обращения к Искре.';
-      if (error instanceof KeySetupError || error instanceof ThreadKeyMismatchError || checkingConnection) {
-        emit(session, { kind: 'provider.warning', summary: message },
-          { kind: 'extension.state', extensionKind: 'iskra/key-help', payload: message });
-      }
-      emit(session, { kind: 'turn.boundary', status: 'failed', error: { message } });
+    const message = error instanceof Error ? error.message : 'Ошибка обращения к Искре.';
+    end = [];
+    if (error instanceof KeySetupError || error instanceof ThreadKeyMismatchError || checkingConnection) {
+      end.push({ kind: 'provider.warning', summary: message },
+        { kind: 'extension.state', extensionKind: 'iskra/key-help', payload: message });
     }
-  } finally {
-    session.active = undefined;
+    end.push({ kind: 'turn.boundary', status: 'failed', error: { message } });
   }
+  // После turn.boundary bb отнесёт поздний input.accepted к следующему ходу.
+  while (active.handoffs.size) await Promise.all(active.handoffs);
+  if (!signal.aborted) emit(session, ...end);
+  session.active = undefined;
 }
 
 const handlers = {
@@ -183,20 +196,32 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     if (!session || data.providerThreadId !== thread) return io.sendError(id, errors.INVALID_PARAMS, 'Нет активного диалога.');
     if (method === 'thread/stop') {
       sessions.delete(thread);
-      if (session.active) {
-        session.active.abort();
+      const active = session.active;
+      if (!active) return io.sendResult(id, {});
+      active.controller.abort();
+      void Promise.all(active.handoffs).then(() => {
         if (data.intent === 'interrupt') emit(session, { kind: 'turn.boundary', status: 'interrupted' });
-      }
-      return io.sendResult(id, {});
+        io.sendResult(id, {});
+      });
+      return;
     }
     if (method === 'turn/steer' && !session.active) return io.sendError(id, errors.NO_ACTIVE_TURN, 'Ход уже завершён.');
     const turn = { input: data.input as PromptInput[], clientRequestId: data.clientRequestId as string,
       reasoningLevel: data.options.reasoningLevel, configuredKey: data.options.envVars?.ISKRA_API_KEY };
     if (session.active) {
-      void enqueueBusyTurn(thread, turn, data.options.envVars).then(
-        () => io.sendResult(id, {}),
+      const { handoffs } = session.active;
+      const handoff = enqueueBusyTurn(thread, turn, data.options.envVars).then(
+        () => {
+          // У записи в очереди будет свой ID. Закрываем исходную команду Send now.
+          if (method === 'turn/steer') emit(session,
+            { kind: 'input.accepted', clientRequestId: turn.clientRequestId },
+            { kind: 'provider.warning', summary: 'Уточнение вернулось в очередь bb. Текущий ответ не изменился.' });
+          io.sendResult(id, {});
+        },
         error => io.sendError(id, errors.BRIDGE_ERROR, error.message),
       );
+      handoffs.add(handoff);
+      void handoff.then(() => handoffs.delete(handoff));
       return;
     }
     io.sendResult(id, {});

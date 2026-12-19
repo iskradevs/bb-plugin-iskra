@@ -23,6 +23,7 @@ if (markerDir) {
 // Delay only the isolated bridge's queue insertion to reproduce Stop winning the race.
 if (process.argv.includes('queue') && process.argv.includes('create') && process.argv.includes('--message-file')) {
   const gate = require('node:path').join(process.env.ISKRA_TEST_MARKERS, 'pause-queue-handoff');
+  if (require('node:fs').existsSync(gate)) require('node:fs').writeFileSync(gate + '.started', '');
   const deadline = Date.now() + 15000;
   const lock = new Int32Array(new SharedArrayBuffer(4));
   while (require('node:fs').existsSync(gate)) {
@@ -45,6 +46,9 @@ if (original) {
     if (url.pathname !== '/api/openai/v1/chat/completions') throw new Error('Unexpected cloud endpoint');
     const body = JSON.parse(init.body);
     const text = body.messages.at(-1).content;
+    if (text.startsWith('Please keep this clarification 🪐 ')) {
+      await files.appendFile(path.join(markerDir, 'clarifications'), text + '\n');
+    }
     if (text === 'wait-for-stop-preaccept') await files.writeFile(path.join(markerDir, 'sent-after-stop'), '');
     if (text === 'simulate policy refusal') return Response.json({ error: { code: 'forbidden' } }, { status: 403 });
     if (text === 'simulate revoked key') return Response.json({ error: { code: 'invalid_api_key' } }, { status: 401 });
