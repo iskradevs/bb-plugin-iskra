@@ -5,7 +5,9 @@ import { readKeySettings, sameKeySettings, saveKey } from './key-settings.mjs';
 
 const popupId = 'iskra-key';
 const settingsChanged = 'bb-plugin-iskra-key-saved';
-const keysUrl = 'https://cloud.iskrabot.ru/settings/api-keys';
+const keysUrl = 'https://cloud.iskrabot.ru/settings/api-keys?preset=chat';
+const feedbackUrl = 'https://cloud.iskrabot.ru/help?feedback=bb';
+const feedbackLabel = 'Обратная связь об Искре ↗';
 const secondary = 'rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50';
 const primary = 'rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50';
 type Settings = Awaited<ReturnType<typeof readKeySettings>>;
@@ -52,19 +54,36 @@ function ThreadBanner({ threadId, projectId }: { threadId: string; projectId: st
   const help = experimental_useThreadExtensionState(threadId, 'key-help');
   if (typeof help !== 'string') return <ProjectBanner key={projectId} projectId={projectId} />;
   return <div className="space-y-1 text-sm"><p>Предыдущий запрос завершился с ошибкой. {help}</p>
-    <button type="button" className={secondary} onClick={() => composer.experimental_openPopup(popupId)}>Ключ Искры</button></div>;
+    <div className="flex flex-wrap items-center gap-3">
+      <button type="button" className={secondary} onClick={() => composer.experimental_openPopup(popupId)}>Ключ Искры</button>
+      <CloudLink href={feedbackUrl} label={feedbackLabel} />
+    </div></div>;
+}
+
+function CloudLink({ href, label }: { href: string; label: string }) {
+  const navigate = useBbNavigate();
+  return <a className="underline" href={href} target="_blank" rel="noreferrer"
+    onClick={e => { if (navigate.openUrl(href)) e.preventDefault(); }}>{label}</a>;
 }
 
 function KeyPopup() {
   const projectId = useComposer().scope.projectId;
-  return projectId ? <KeyForm key={projectId} projectId={projectId} /> : <p>Определяем проект…</p>;
+  return <div className="space-y-3 p-3 text-sm">
+    <div><CloudLink href={keysUrl} label="Получить ключ для чата ↗" />
+      <p>Для общения уже выбрано «Только чат» (chat:run). Если видите список ключей, нажмите «Создать ключ» и выберите этот набор.</p>
+    </div>
+    {projectId ? <KeyForm key={projectId} projectId={projectId} /> : <p>Определяем проект…</p>}
+    <div className="select-text break-all text-xs text-muted-foreground">
+      <p>Получить ключ<br /><CloudLink href={keysUrl} label={keysUrl} /></p>
+      <p>Обратная связь<br /><CloudLink href={feedbackUrl} label={feedbackUrl} /></p>
+    </div>
+  </div>;
 }
 
 function KeyForm({ projectId }: { projectId: string }) {
   const composer = useComposer();
   const sdk = useSdk();
   const rpc = useRpc<typeof rpcContract>();
-  const navigate = useBbNavigate();
   const { settings, failed, reload } = useKeySettings(projectId);
   const [key, setKey] = useState('');
   const [scope, setScope] = useState<'project' | 'global'>('project');
@@ -145,7 +164,7 @@ function KeyForm({ projectId }: { projectId: string }) {
       <p>Если вы сменили ключ, начните новый диалог. Для продолжения старого нужен прежний ключ.</p>}
     <button type="button" className={secondary} onClick={close}>Готово</button>
   </div>;
-  if (!settings) return <div className="space-y-2 p-3 text-sm" role="status">
+  if (!settings) return <div className="space-y-2" role="status">
     <p>{failed ? 'Не удалось прочитать настройки ключа в bb.' : 'Загружаем настройки ключа…'}</p>
     {error && <p>{error}</p>}
     {failed && <button type="button" className={secondary} onClick={reload}>Повторить</button>}
@@ -156,7 +175,7 @@ function KeyForm({ projectId }: { projectId: string }) {
   function submit() {
     if (key.trim() && phase === 'edit') void (profile ? save() : verify());
   }
-  return <div className="space-y-3 p-3 text-sm" onKeyDown={e => {
+  return <div className="space-y-3" onKeyDown={e => {
     if (e.key !== 'Enter') return;
     e.stopPropagation();
     if (e.target instanceof HTMLInputElement) { e.preventDefault(); submit(); }
@@ -165,9 +184,6 @@ function KeyForm({ projectId }: { projectId: string }) {
       <p className="text-muted-foreground">{settings.project ? 'Задан ключ проекта «' + settings.name + '».'
         : settings.global ? 'Задан общий ключ bb.' : 'В bb ключ не задан.'}</p>
     </div>
-    <p><a className="underline" href={keysUrl} target="_blank" rel="noreferrer"
-      onClick={e => { if (navigate.openUrl(keysUrl)) e.preventDefault(); }}>Получить ключ в Искре ↗</a>
-      <br />Достаточно права «Чат и прогоны» (chat:run).</p>
     <label className="block">Личный API-ключ
       <input type="password" autoComplete="off" spellCheck={false} value={key} maxLength={256} disabled={busy}
         className="mt-1 block w-full rounded-md border border-input bg-background px-2 py-1.5"
@@ -192,10 +208,17 @@ function KeyForm({ projectId }: { projectId: string }) {
 }
 
 export default definePluginApp(app => {
+  app.commands.register({
+    id: 'feedback', title: feedbackLabel,
+    run: ({ navigate }) => { navigate.openUrl(feedbackUrl); },
+  });
   app.composer.customize({
     id: popupId, scopes: ['new-thread', 'thread'],
     banners: [{ id: 'connect', chrome: 'bare', component: KeyBanner }],
-    plusMenu: [{ id: 'key', label: 'Ключ Искры', run: ({ composer }) => { composer.experimental_openPopup(popupId); } }],
+    plusMenu: [
+      { id: 'key', label: 'Ключ Искры', run: ({ composer }) => { composer.experimental_openPopup(popupId); } },
+      { id: 'feedback', label: feedbackLabel, run: ({ navigate }) => { navigate.openUrl(feedbackUrl); } },
+    ],
     experimental_popups: [{ id: popupId, label: 'Ключ Искры', component: KeyPopup }],
   });
 });
